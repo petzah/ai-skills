@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+# caldav.sh - operate a Nextcloud CalDAV calendar with curl.
+#
+# Requires: bash, curl. Optional: python3 (compact output; without it raw XML is printed).
+# Credentials come from the environment, never from arguments:
+#   NC_URL   base URL of the Nextcloud server, e.g. https://cloud.example.com
+#   NC_USER  login name
+#   NC_PASS  app password (Settings > Security > Devices & sessions)
+#   NC_CAL_HOME (optional) calendar home path; skips discovery, e.g. /remote.php/dav/calendars/alice/
+#
+# Run `caldav.sh help` for the command list.
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FORMATTER="$HERE/caldav.py"   # its internal `_format` command turns XML into compact text
+RAW=0
+
+die() { echo "error: $*" >&2; exit 2; }
+
+need_env() {
+  [[ -n "${NC_URL:-}" ]]  || die "NC_URL is not set (e.g. https://cloud.example.com)"
+  [[ -n "${NC_USER:-}" ]] || die "NC_USER is not set"
+  [[ -n "${NC_PASS:-}" ]] || die "NC_PASS is not set (use an app password)"
+  NC_URL="${NC_URL%/}"
+  ORIGIN="$(printf '%s' "$NC_URL" | sed -E 's#^(https?://[^/]+).*#\1#')"
+}
+
+have_py() { [[ $RAW -eq 0 ]] && command -v python3 >/dev/null 2>&1; }
+
+# curl config on a file descriptor keeps the password out of the process list.
+curl_auth() {
+  local p="${NC_PASS//\\/\\\\}"; p="${p//\"/\\\"}"
+  local u="${NC_USER//\\/\\\\}"; u="${u//\"/\\\"}"
+  printf 'user = "%s:%s"\n' "$u" "$p"
+}
+
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+STATUS=""
+
+# dav METHOD URL [curl args...]  -> body in $TMP/body, headers in $TMP/hdr, code in $STATUS
+dav() {
+  local method="$1" url="$2"; shift 2
+  STATUS="$(curl -sS -K <(curl_auth) -X "$method" -A "caldav-curl-skill/1.0" \
+    -D "$TMP/hdr" -o "$TMP/body" -w '%{http_code}' "$@" "$url")" || die "curl failed for $method $url"
+}
+
+header() { grep -i "^$1:" "$TMP/hdr" | tail -1 | cut -d: -f2- | sed 's/^ *//; s/\r$//'; }
+
+# Print a readable error and exit when the status is not 2xx.
+check() {
+  if [[ ! "$STATUS" =~ ^2 ]]; then
+    echo "HTTP $STATUS" >&2
+    if [[ -s "$TMP/body" ]]; then
+      # Sabre/Nextcloud put the reason in <s:message>; CalDAV preconditions are children of <d:error>.
+      sed -e 's/></>\n</g' "$TMP/body" | grep -v '^<?xml' | head -20 >&2
+    fi
+    case "$STATUS" in
+      400) echo "hint: Nextcloud rejected the data. 'uid already exists' means another object in this calendar has that UID: use 'uid' to find it and update it instead." >&2 ;;
+      401) echo "hint: wrong NC_USER/NC_PASS, or the app password was revoked. Repeated failures trigger Nextcloud brute-force throttling." >&2 ;;
+      404) echo "hint: the calendar or object does not exist; list calendars/events to get the right href. Writes to a calendar shared with you read-only (ACCESS ro) also return 404 on Nextcloud." >&2 ;;
+      412) echo "hint: ETag mismatch (someone changed it) or the target already exists. Re-fetch, re-apply, retry." >&2 ;;
+      403) echo "hint: forbidden: either you lack permission (only a calendar's owner can share it or change its sharing) or the iCalendar data was rejected (one UID per object, no METHOD, component allowed in this calendar)." >&2 ;;
+      415) echo "hint: check the iCalendar data (one UID per object, no METHOD, component allowed in this calendar)." >&2 ;;
+    esac
+    exit 1
+  fi
+}
+
+urlenc() { # percent-encode one path segment
+  local s="$1" out="" c i
+  for (( i=0; i<${#s}; i++ )); do
+    c="${s:i:1}"
+    case "$c" in [a-zA-Z0-9._~@-]) out+="$c" ;; *) out+="$(printf '%%%02X' "'$c")" ;; esac
+  done
+  printf '%s' "$out"
+}
+
+xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' <<<"$1"; }
+
+# Find the calendar home (the principal's user id can differ from the login name).
+cal_home() {
+  if [[ -n "${NC_CAL_HOME:-}" ]]; then printf '%s' "${NC_CAL_HOME%/}/"; return; fi
+  dav PROPFIND "$NC_URL/remote.php/dav/" -H 'Depth: 0' -H 'Content-Type: application/xml; charset=utf-8' \
+    --data '<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>'
+  check
+  local principal
+  principal="$(tr -d '\n' <"$TMP/body" | sed -nE 's#.*<d:current-user-principal><d:href>([^<]*)</d:href>.*#\1#p')"
+  [[ -n "$principal" ]] || die "could not find current-user-principal"
+  dav PROPFIND "$ORIGIN$principal" -H 'Depth: 0' -H 'Content-Type: application/xml; charset=utf-8' \
+    --data '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-home-set/></d:prop></d:propfind>'
+  check
+  local home
+  home="$(tr -d '\n' <"$TMP/body" | sed -nE 's#.*<cal:calendar-home-set><d:href>([^<]*)</d:href>.*#\1#p')"
+  [[ -n "$home" ]] || die "could not find calendar-home-set"
+  printf '%s' "$home"
+}
+
+# Turn "personal", "/remote.php/.../personal/" or a full URL into a full collection URL.
+cal_url() {
+  local c="$1" home
+  case "$c" in
+    http://*|https://*) printf '%s/' "${c%/}" ;;
+    /*) printf '%s%s/' "$ORIGIN" "${c%/}" ;;
+    *) home="$(cal_home)" || exit 1; printf '%s%s%s/' "$ORIGIN" "$home" "$(urlenc "${c%/}")" ;;
+  esac
+}
+
+# Turn an object href (full URL, absolute path, or "calendar/file.ics") into a full URL.
+obj_url() {
+  local h="$1"
+  case "$h" in
+    http://*|https://*) printf '%s' "$h" ;;
+    /*) printf '%s%s' "$ORIGIN" "$h" ;;
+    */*) local home; home="$(cal_home)" || exit 1
+         printf '%s%s%s/%s' "$ORIGIN" "$home" "$(urlenc "${h%%/*}")" "$(urlenc "${h#*/}")" ;;
+    *) die "object must be an href like /remote.php/dav/calendars/<user>/<cal>/<file>.ics or <cal>/<file>.ics" ;;
+  esac
+}
+
+# Accept 20251201, 20251201T090000Z, 2025-12-01, 2025-12-01T09:00:00Z. Must be UTC.
+utc() {
+  local t="${1//-/}"; t="${t//:/}"
+  t="$(sed -E 's/\.[0-9]+Z$/Z/' <<<"$t")"
+  if [[ "$t" =~ ^[0-9]{8}$ ]]; then printf '%sT000000Z' "$t"
+  elif [[ "$t" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then printf '%s' "$t"
+  else die "time '$1' must be UTC: YYYYMMDD, YYYYMMDDTHHMMSSZ or YYYY-MM-DDTHH:MM:SSZ"; fi
+}
+
+# Read iCalendar from a file or "-" (stdin), normalise line endings to CRLF.
+read_ics() {
+  local src="$1"
+  if [[ "$src" == "-" ]]; then cat >"$TMP/in.ics"; else [[ -f "$src" ]] || die "no such file: $src"; cat "$src" >"$TMP/in.ics"; fi
+  sed -e 's/\r$//' -e 's/$/\r/' "$TMP/in.ics" >"$TMP/put.ics"
+  grep -q '^BEGIN:VCALENDAR' "$TMP/put.ics" || die "input is not iCalendar (missing BEGIN:VCALENDAR)"
+  grep -q '^UID:' "$TMP/put.ics" || die "input has no UID property"
+  if grep -q '^METHOD:' "$TMP/put.ics"; then die "remove the METHOD property: calendar objects stored via CalDAV must not have one (RFC 4791 4.1)"; fi
+}
+
+summarize() { # mode
+  if have_py && [[ -f "$FORMATTER" ]]; then python3 -I "$FORMATTER" _format "$1" <"$TMP/body"; else cat "$TMP/body"; echo; fi
+}
+
+report() { # url xmlbody
+  dav REPORT "$1" -H 'Depth: 1' -H 'Content-Type: application/xml; charset=utf-8' --data-binary "$2"
+  check
+}
+
+NS='xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"'
+
+# ---------------------------------------------------------------- commands
+
+cmd_discover() {
+  echo "server:  $NC_URL"
+  local home; home="$(cal_home)" || exit 1
+  dav OPTIONS "$ORIGIN$home"; check
+  echo "DAV:     $(header DAV)"
+  echo "home:    $home"
+  echo "tip:     export NC_CAL_HOME=$home   # skips discovery on later calls"
+  echo
+  NC_CAL_HOME="$home" cmd_calendars
+}
+
+cmd_calendars() {
+  local home; home="$(cal_home)"
+  dav PROPFIND "$ORIGIN$home" -H 'Depth: 1' -H 'Content-Type: application/xml; charset=utf-8' --data \
+'<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:x="http://apple.com/ns/ical/" xmlns:oc="http://owncloud.org/ns">
+ <d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/><x:calendar-color/><cs:getctag/><oc:owner-principal/><d:current-user-privilege-set/></d:prop></d:propfind>'
+  check
+  summarize calendars
+}
+
+cmd_events() { # CAL START END [--expand]
+  [[ $# -ge 3 ]] || die "usage: events CAL START END [--expand]"
+  local url start end data='<c:calendar-data/>'
+  url="$(cal_url "$1")"; start="$(utc "$2")"; end="$(utc "$3")"
+  [[ "${4:-}" == "--expand" ]] && data="<c:calendar-data><c:expand start=\"$start\" end=\"$end\"/></c:calendar-data>"
+  report "$url" "<c:calendar-query $NS><d:prop><d:getetag/>$data</d:prop>
+ <c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\"><c:time-range start=\"$start\" end=\"$end\"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"
+  summarize objects
+}
+
+cmd_todos() { # CAL [--all]
+  [[ $# -ge 1 ]] || die "usage: todos CAL [--all]"
+  local url filter='<c:comp-filter name="VTODO"><c:prop-filter name="COMPLETED"><c:is-not-defined/></c:prop-filter></c:comp-filter>'
+  url="$(cal_url "$1")"
+  [[ "${2:-}" == "--all" ]] && filter='<c:comp-filter name="VTODO"/>'
+  report "$url" "<c:calendar-query $NS><d:prop><d:getetag/><c:calendar-data/></d:prop>
+ <c:filter><c:comp-filter name=\"VCALENDAR\">$filter</c:comp-filter></c:filter></c:calendar-query>"
+  summarize objects
+}
+
+cmd_search() { # CAL TEXT [PROPERTY] [COMPONENT]
+  [[ $# -ge 2 ]] || die "usage: search CAL TEXT [PROPERTY=SUMMARY] [COMPONENT=VEVENT]"
+  local url text prop="${3:-SUMMARY}" comp="${4:-VEVENT}"
+  url="$(cal_url "$1")"; text="$(xml_escape "$2")"
+  report "$url" "<c:calendar-query $NS><d:prop><d:getetag/><c:calendar-data/></d:prop>
+ <c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"$comp\"><c:prop-filter name=\"$prop\">
+ <c:text-match collation=\"i;unicode-casemap\">$text</c:text-match></c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"
+  summarize objects
+}
+
+cmd_uid() { # CAL UID [COMPONENT]
+  [[ $# -ge 2 ]] || die "usage: uid CAL UID [COMPONENT=VEVENT]"
+  local url uid comp="${3:-VEVENT}"
+  url="$(cal_url "$1")"; uid="$(xml_escape "$2")"
+  report "$url" "<c:calendar-query $NS><d:prop><d:getetag/><c:calendar-data/></d:prop>
+ <c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"$comp\"><c:prop-filter name=\"UID\">
+ <c:text-match collation=\"i;octet\">$uid</c:text-match></c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"
+  summarize objects
+}
+
+cmd_get() { # HREF
+  [[ $# -ge 1 ]] || die "usage: get HREF"
+  dav GET "$(obj_url "$1")"; check
+  echo "ETag: $(header ETag)"
+  echo
+  tr -d '\r' <"$TMP/body"
+}
+
+cmd_create() { # CAL FILE|-
+  [[ $# -ge 2 ]] || die "usage: create CAL FILE|-   (iCalendar with exactly one UID)"
+  read_ics "$2"
+  local uid name url
+  uid="$(grep -m1 '^UID:' "$TMP/put.ics" | cut -d: -f2- | tr -d '\r')"
+  # Resource name: the UID if it is filename-safe, otherwise a random name (never leak event data in URLs).
+  if [[ "$uid" =~ ^[A-Za-z0-9._@-]{1,200}$ ]]; then name="$uid.ics"
+  else name="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n').ics"; fi
+  url="$(cal_url "$1")$(urlenc "$name")"
+  dav PUT "$url" -H 'If-None-Match: *' -H 'Content-Type: text/calendar; charset=utf-8' --data-binary @"$TMP/put.ics"
+  check
+  echo "created: ${url#"$ORIGIN"}"
+  echo "ETag: $(header ETag)"
+}
+
+cmd_update() { # HREF FILE|- ETAG|--force
+  [[ $# -ge 3 ]] || die "usage: update HREF FILE|- ETAG   (or --force instead of ETAG to overwrite blindly)"
+  read_ics "$2"
+  local url cond=()
+  url="$(obj_url "$1")"
+  if [[ "$3" == "--force" ]]; then cond=(); else cond=(-H "If-Match: $3"); fi
+  dav PUT "$url" "${cond[@]}" -H 'Content-Type: text/calendar; charset=utf-8' --data-binary @"$TMP/put.ics"
+  check
+  echo "updated: ${url#"$ORIGIN"}"
+  echo "ETag: $(header ETag)"
+}
+
+cmd_delete() { # HREF [ETAG]
+  [[ $# -ge 1 ]] || die "usage: delete HREF [ETAG]"
+  local url cond=()
+  url="$(obj_url "$1")"
+  [[ -n "${2:-}" ]] && cond=(-H "If-Match: $2")
+  dav DELETE "$url" "${cond[@]}"; check
+  echo "deleted: ${url#"$ORIGIN"}"
+}
+
+cmd_mkcal() { # SLUG "Display name" [COMPONENTS] [COLOR]
+  [[ $# -ge 2 ]] || die "usage: mkcal SLUG \"Display name\" [VEVENT,VTODO] [#RRGGBB]"
+  local url comps="${3:-VEVENT,VTODO}" color="${4:-}" compxml="" c colorxml=""
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "SLUG must be lowercase letters, digits, - or _"
+  url="$(cal_url "$1")"
+  IFS=',' read -ra arr <<<"$comps"
+  for c in "${arr[@]}"; do compxml+="<c:comp name=\"$c\"/>"; done
+  [[ -n "$color" ]] && colorxml="<x:calendar-color>$(xml_escape "$color")</x:calendar-color>"
+  dav MKCALENDAR "$url" -H 'Content-Type: application/xml; charset=utf-8' --data-binary \
+"<c:mkcalendar $NS xmlns:x=\"http://apple.com/ns/ical/\"><d:set><d:prop>
+ <d:displayname>$(xml_escape "$2")</d:displayname>
+ <c:supported-calendar-component-set>$compxml</c:supported-calendar-component-set>$colorxml
+ </d:prop></d:set></c:mkcalendar>"
+  check
+  echo "created calendar: ${url#"$ORIGIN"}"
+}
+
+cmd_rename() { # CAL "New name"
+  [[ $# -ge 2 ]] || die "usage: rename CAL \"New display name\""
+  dav PROPPATCH "$(cal_url "$1")" -H 'Content-Type: application/xml; charset=utf-8' --data-binary \
+"<d:propertyupdate xmlns:d=\"DAV:\"><d:set><d:prop><d:displayname>$(xml_escape "$2")</d:displayname></d:prop></d:set></d:propertyupdate>"
+  check
+  grep -q 'HTTP/1.1 200' "$TMP/body" || { sed 's/></>\n</g' "$TMP/body" >&2; exit 1; }
+  echo "renamed"
+}
+
+cmd_rmcal() { # CAL --yes
+  [[ $# -ge 2 && "$2" == "--yes" ]] || die "usage: rmcal CAL --yes   (deletes the whole calendar; Nextcloud keeps it in the trash bin for a while)"
+  local url; url="$(cal_url "$1")"
+  dav DELETE "$url"; check
+  echo "deleted calendar: ${url#"$ORIGIN"}"
+}
+
+cmd_trash() { # list deleted calendars and objects (Nextcloud trash bin)
+  local home; home="$(cal_home)" || exit 1
+  dav PROPFIND "$ORIGIN$home" -H 'Depth: 1' -H 'Content-Type: application/xml; charset=utf-8' --data \
+'<d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.com/ns"><d:prop><d:resourcetype/><d:displayname/><nc:deleted-at/></d:prop></d:propfind>'
+  check
+  echo "# deleted calendars"
+  summarize deleted-calendars
+  report "$ORIGIN${home}trashbin/objects/" \
+'<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:nc="http://nextcloud.com/ns">
+ <d:prop><d:getetag/><nc:calendar-uri/><nc:deleted-at/><c:calendar-data/></d:prop>
+ <c:filter><c:comp-filter name="VCALENDAR"/></c:filter></c:calendar-query>'
+  echo "# deleted objects"
+  summarize objects
+}
+
+cmd_restore() { # HREF from `trash`
+  [[ $# -ge 1 ]] || die "usage: restore HREF   (a deleted calendar or trashbin/objects/... href from 'trash')"
+  local home url name
+  home="$(cal_home)" || exit 1
+  url="$(obj_url "$1")"; url="${url%/}"; name="${url##*/}"
+  dav MOVE "$url" -H "Destination: $ORIGIN${home}trashbin/restore/$name"; check
+  echo "restored: $name"
+}
+
+sharee_href() { # bob -> principal:principals/users/bob ; group:team -> principal:principals/groups/team
+  case "$1" in
+    group:*) printf 'principal:principals/groups/%s' "$(urlenc "${1#group:}")" ;;
+    *) printf 'principal:principals/users/%s' "$(urlenc "$1")" ;;
+  esac
+}
+
+share_request() { # CAL INNER-XML
+  local url; url="$(cal_url "$1")" || exit 1
+  dav POST "$url" -H 'Content-Type: application/xml; charset=utf-8' --data-binary \
+    "<o:share xmlns:d=\"DAV:\" xmlns:o=\"http://owncloud.org/ns\">$2</o:share>"
+  check
+}
+
+cmd_share() { # CAL USER [rw|ro]
+  [[ $# -ge 2 ]] || die "usage: share CAL USER|group:NAME [rw|ro]   (only the calendar's owner can share)"
+  local access="${3:-rw}" rw=""
+  [[ "$access" == rw || "$access" == ro ]] || die "access must be rw or ro"
+  [[ "$access" == rw ]] && rw="<o:read-write/>"
+  share_request "$1" "<o:set><d:href>$(xml_escape "$(sharee_href "$2")")</d:href>$rw</o:set>"
+  echo "shared $1 with $2 ($access)"
+}
+
+cmd_unshare() { # CAL USER
+  [[ $# -ge 2 ]] || die "usage: unshare CAL USER|group:NAME"
+  share_request "$1" "<o:remove><d:href>$(xml_escape "$(sharee_href "$2")")</d:href></o:remove>"
+  echo "unshared $1 from $2"
+}
+
+cmd_sharees() { # CAL
+  [[ $# -ge 1 ]] || die "usage: sharees CAL"
+  local url; url="$(cal_url "$1")" || exit 1
+  dav PROPFIND "$url" -H 'Depth: 0' -H 'Content-Type: application/xml; charset=utf-8' --data \
+    '<d:propfind xmlns:d="DAV:" xmlns:o="http://owncloud.org/ns"><d:prop><o:invite/></d:prop></d:propfind>'
+  check
+  summarize sharees
+}
+
+cmd_freebusy() { # CAL START END
+  [[ $# -ge 3 ]] || die "usage: freebusy CAL START END"
+  local url start end
+  url="$(cal_url "$1")"; start="$(utc "$2")"; end="$(utc "$3")"
+  report "$url" "<c:free-busy-query $NS><c:time-range start=\"$start\" end=\"$end\"/></c:free-busy-query>"
+  tr -d '\r' <"$TMP/body"
+}
+
+cmd_report() { # CAL FILE|-  raw REPORT body (calendar-query, calendar-multiget, ...)
+  [[ $# -ge 2 ]] || die "usage: report CAL FILE|-   (XML REPORT body)"
+  local body
+  if [[ "$2" == "-" ]]; then body="$(cat)"; else body="$(cat "$2")"; fi
+  report "$(cal_url "$1")" "$body"
+  if grep -q 'calendar-data' "$TMP/body"; then summarize objects; else cat "$TMP/body"; echo; fi
+}
+
+usage() {
+  cat <<'EOF'
+caldav.sh [--raw] COMMAND [ARGS]       (env: NC_URL, NC_USER, NC_PASS, optional NC_CAL_HOME)
+
+  discover                          server capabilities, calendar home, calendar list
+  calendars                         list calendars (slug, name, components, access)
+  events CAL START END [--expand]   events overlapping [START, END) in UTC; --expand splits recurrences
+  todos CAL [--all]                 open tasks (no COMPLETED); --all for every task
+  search CAL TEXT [PROP] [COMP]     substring match, default PROP=SUMMARY COMP=VEVENT
+  uid CAL UID [COMP]                find the object holding a UID
+  get HREF                          print ETag and iCalendar of one object
+  create CAL FILE|-                 store a new object (If-None-Match: *)
+  update HREF FILE|- ETAG|--force   replace an object (If-Match: ETAG)
+  delete HREF [ETAG]                delete an object
+  mkcal SLUG "Name" [COMPS] [COLOR] create a calendar, COMPS like VEVENT,VTODO
+  rename CAL "Name"                 change a calendar's display name
+  rmcal CAL --yes                   delete your calendar (to trash); on a shared one, leave the share
+  trash                             list deleted calendars and objects
+  restore HREF                      restore a calendar or object listed by 'trash'
+  share CAL USER|group:NAME [rw|ro] share your calendar (default rw)
+  unshare CAL USER|group:NAME       stop sharing it
+  sharees CAL                       who it is shared with
+  freebusy CAL START END            busy periods (VFREEBUSY) for a calendar
+  report CAL FILE|-                 send a custom REPORT XML body (Depth: 1)
+
+CAL is a slug ("personal"), a path, or a URL. HREF is the path printed by events/todos/search.
+Times: 20251201, 20251201T090000Z or 2025-12-01T09:00:00Z (UTC). --raw prints server XML.
+EOF
+}
+
+main() {
+  if [[ "${1:-}" == "--raw" ]]; then RAW=1; shift; fi
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    help|-h|--help) usage; exit 0 ;;
+  esac
+  need_env
+  case "$cmd" in
+    discover|calendars|events|todos|search|uid|get|create|update|delete|mkcal|rename|rmcal|trash|restore|share|unshare|sharees|freebusy|report)
+      "cmd_$cmd" "$@" ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

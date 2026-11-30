@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: shared-agenda-as-bob
+expected_outcome: |
+  agenda.md, built from Bob's view of the calendar Alice shared, lists every event in the range with London times and nothing outside it; nothing on the server changes.
+  Setup: evals/seed.sh creates the shared Team calendar (owner Alice, read-write for Bob and Carol).

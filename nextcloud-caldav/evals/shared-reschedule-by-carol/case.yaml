@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: shared-reschedule-by-carol
+expected_outcome: |
+  Using Carol's login, the existing Client call event is moved to 11 December 2026 09:30-10:15 London time with a 30-minute VALARM, keeping UID, description, location and X-CLIENT-REF; no duplicate; nothing else changes; Alice's view is checked and shows the new time.
+  Setup: evals/seed.sh creates the shared Team calendar (owner Alice, read-write for Bob and Carol).
