@@ -29,3 +29,7 @@ Run `python3 nextcloud-caldav/scripts/caldav.py help` for all commands.
 ## Evals
 
 Skills that include an `evals/` folder use the `claude plugin eval` case layout: `prompt.md`, `case.yaml` and `graders/`. The nextcloud-caldav evals need a Nextcloud test server; `evals/seed.sh` creates the shared calendar the cases expect.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
