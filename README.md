@@ -28,6 +28,35 @@ python3 nextcloud-caldav/scripts/caldav.py task personal "Renew passport" --due 
 
 Run `python3 nextcloud-caldav/scripts/caldav.py help` for all commands.
 
+### nextcloud-caldav in OpenClaw
+
+The skill declares `NC_PASS` as its `primaryEnv`, so OpenClaw can supply the app password as the skill's `apiKey` from a SecretRef, keeping it out of `openclaw.json`. `NC_URL` and `NC_USER` aren't secret and go in `env`. In `~/.openclaw/openclaw.json`:
+
+```json5
+{
+  secrets: {
+    providers: {
+      // a private file (chmod 600), e.g. {"nextcloud": {"app_password": "xxxxx-xxxxx-xxxxx-xxxxx-xxxxx"}}
+      filemain: { source: "file", path: "~/.openclaw/secrets.json", mode: "json" }
+    }
+  },
+  skills: {
+    entries: {
+      "nextcloud-caldav": {
+        apiKey: { source: "file", provider: "filemain", id: "/nextcloud/app_password" },
+        env: { NC_URL: "https://cloud.example.com", NC_USER: "alice" }
+      }
+    }
+  }
+}
+```
+
+An `exec` provider (a password manager or vault helper) works the same way. Then run `openclaw secrets audit --check` to confirm no plain-text copy is left behind.
+
+- OpenClaw sets these variables only for host runs. In a Docker sandbox they have no effect; pass them with `agents.defaults.sandbox.docker.env` or a mounted secret file instead.
+- Skill `env` doesn't override a variable that's already set in the gateway's environment.
+- The agent can still read the password from its own process environment. Use a Nextcloud app password, which can be revoked on its own, ideally for a dedicated user that only has the calendars it needs shared with it.
+
 ## Evals
 
 Skills that include an `evals/` folder use the `claude plugin eval` case layout: `prompt.md`, `case.yaml` and `graders/`. The nextcloud-caldav evals need a Nextcloud test server; `evals/seed.sh` creates the shared calendar the cases expect.

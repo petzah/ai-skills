@@ -2,6 +2,7 @@
 name: nextcloud-caldav
 description: Read and change a Nextcloud calendar over CalDAV using a bundled Python (standard library only) or curl client - list calendars, find events in a date range, search, create, reschedule, cancel or delete events, manage tasks/to-dos (open or overdue lists, due dates, priorities, tags, subtasks, done/reopen), create, rename, delete or share calendars (read-write or read-only, with users or groups), work in calendars other people shared with you, and restore deleted items from the trash bin. Use this whenever the user wants anything done in their Nextcloud calendar or tasks ("what's on my calendar next week", "book a meeting Tuesday at 3", "move my dentist appointment", "mark the report task done", "what's overdue?", "add a subtask under the party task", "share the team calendar with Bob and Carol"), or mentions CalDAV, remote.php/dav, .ics objects on a Nextcloud server, or automating a Nextcloud calendar from a script, even if they don't say "CalDAV" or "curl".
 compatibility: Needs network access to the Nextcloud server and Python 3.8+ (standard library only, scripts/caldav.py). Falls back to bash + curl (scripts/caldav.sh) where Python is missing. Works in any agent harness that can run shell commands.
+metadata: {"openclaw": {"primaryEnv": "NC_PASS", "requires": {"env": ["NC_URL", "NC_USER", "NC_PASS"], "anyBins": ["python3", "curl"]}}}
 ---
 
 # Nextcloud calendar via CalDAV
@@ -27,6 +28,7 @@ export NC_PASS="xxxxx-xxxxx-xxxxx-xxxxx-xxxxx"  # app password
 ```
 
 - Ask the user for an **app password** (Nextcloud → Settings → Security → Devices & sessions → "Create new app password"). Their normal password fails once two-factor login is enabled, and an app password can be revoked on its own.
+- If the variables are already set (for example by the harness: OpenClaw injects them from its skill config), use them as they are and don't ask for credentials.
 - Never print or echo `NC_PASS`. Don't write it into files you create, and don't repeat it back in chat.
 - Several 401s in a row make Nextcloud throttle the client's IP for a while. After one 401, stop and check the credentials with the user before trying again.
 
