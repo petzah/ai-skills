@@ -2,7 +2,20 @@
 name: nextcloud-caldav
 description: Read and change a Nextcloud calendar over CalDAV using a bundled Python (standard library only) or curl client - list calendars, find events in a date range, search, create, reschedule, cancel or delete events, manage tasks/to-dos (open or overdue lists, due dates, priorities, tags, subtasks, done/reopen), create, rename, delete or share calendars (read-write or read-only, with users or groups), work in calendars other people shared with you, and restore deleted items from the trash bin. Use this whenever the user wants anything done in their Nextcloud calendar or tasks ("what's on my calendar next week", "book a meeting Tuesday at 3", "move my dentist appointment", "mark the report task done", "what's overdue?", "add a subtask under the party task", "share the team calendar with Bob and Carol"), or mentions CalDAV, remote.php/dav, .ics objects on a Nextcloud server, or automating a Nextcloud calendar from a script, even if they don't say "CalDAV" or "curl".
 compatibility: Needs network access to the Nextcloud server and Python 3.8+ (standard library only, scripts/caldav.py). Falls back to bash + curl (scripts/caldav.sh) where Python is missing. Works in any agent harness that can run shell commands.
-metadata: {"openclaw": {"primaryEnv": "NC_PASS", "requires": {"env": ["NC_URL", "NC_USER", "NC_PASS"], "anyBins": ["python3", "curl"]}}}
+metadata: {
+  "openclaw": {
+    "emoji": "📅",
+    "homepage": "https://github.com/petzah/ai-skills/tree/main/nextcloud-caldav",
+    "primaryEnv": "NC_PASS",
+    "requires": {"env": ["NC_URL", "NC_USER", "NC_PASS"], "anyBins": ["python3", "curl"]},
+    "envVars": [
+      {"name": "NC_URL", "required": true, "description": "Nextcloud server root, e.g. https://cloud.example.com (no /remote.php path)"},
+      {"name": "NC_USER", "required": true, "description": "Nextcloud login name"},
+      {"name": "NC_PASS", "required": true, "description": "Nextcloud app password (Settings > Security > Devices & sessions), not the login password"},
+      {"name": "NC_CAL_HOME", "required": false, "description": "Calendar home path printed by discover; optional, saves two discovery requests per call"}
+    ]
+  }
+}
 ---
 
 # Nextcloud calendar via CalDAV
@@ -78,6 +91,7 @@ python3 scripts/caldav.py trash | restore HREF
 python3 scripts/caldav.py share CAL USER|group:NAME [rw|ro]   # owner only; default rw
 python3 scripts/caldav.py unshare CAL USER|group:NAME
 python3 scripts/caldav.py sharees CAL                       # SHAREE ACCESS NAME
+python3 scripts/caldav.py version                           # skill version; needs no credentials
 python3 scripts/caldav.py freebusy CAL START END
 python3 scripts/caldav.py report CAL FILE|-                 # custom REPORT XML (see references/queries.md)
 ```

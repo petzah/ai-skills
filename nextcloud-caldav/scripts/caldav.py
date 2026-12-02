@@ -972,6 +972,7 @@ USAGE = """caldav.py [--raw] COMMAND [ARGS]       (env: NC_URL, NC_USER, NC_PASS
   sharees CAL                       who it is shared with
   freebusy CAL START END            busy periods (VFREEBUSY) for a calendar
   report CAL FILE|-                 send a custom REPORT XML body (Depth: 1)
+  version                           print the skill version (no credentials needed)
 
 CAL is a slug ("personal"), a path, or a URL. HREF is the path printed by events/todos/search.
 Times: 20251201, 20251201T090000Z or 2025-12-01T09:00:00Z (UTC). --raw prints server XML.
@@ -1023,6 +1024,9 @@ def main(argv=None):
     rest = argv[1:]
     if cmd in ("help", "-h", "--help"):
         sys.stdout.write(USAGE)
+        return 0
+    if cmd in ("version", "--version"):
+        sys.stdout.write(f"nextcloud-caldav {VERSION} (python)\n")
         return 0
     if cmd == "_format":  # internal: caldav.sh pipes XML here for formatting
         if not rest or rest[0] not in FORMATTERS:

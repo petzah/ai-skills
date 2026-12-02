@@ -582,6 +582,7 @@ caldav.sh [--raw] COMMAND [ARGS]       (env: NC_URL, NC_USER, NC_PASS, optional 
   sharees CAL                       who it is shared with
   freebusy CAL START END            busy periods (VFREEBUSY) for a calendar
   report CAL FILE|-                 send a custom REPORT XML body (Depth: 1)
+  version                           print the skill version (no credentials needed)
 
 CAL is a slug ("personal"), a path, or a URL. HREF is the path printed by events/todos/search.
 Times: 20251201, 20251201T090000Z or 2025-12-01T09:00:00Z (UTC). --raw prints server XML.
@@ -594,6 +595,7 @@ main() {
   local cmd="${1:-help}"; shift || true
   case "$cmd" in
     help|-h|--help) usage; exit 0 ;;
+    version|--version) printf 'nextcloud-caldav %s (curl)\n' "$VERSION"; exit 0 ;;
   esac
   need_env
   local pos=()
