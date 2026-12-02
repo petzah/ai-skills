@@ -6,7 +6,7 @@ Agent skills in the open `SKILL.md` format. Each skill is a folder with a `SKILL
 
 | Skill | What it does |
 |---|---|
-| [`nextcloud-caldav`](nextcloud-caldav/) | Read and change Nextcloud calendars and tasks over CalDAV: agendas, create, reschedule, delete, recurring events, tasks, calendar sharing between users, and the trash bin. It comes with a client that uses only the Python standard library (`scripts/caldav.py`), plus a bash + curl fallback (`scripts/caldav.sh`). |
+| [`nextcloud-caldav`](nextcloud-caldav/) | Read and change Nextcloud calendars and tasks over CalDAV: agendas, create, reschedule, delete, recurring events, tasks (overdue lists, due dates, priorities, tags, subtasks, done/reopen), calendar sharing between users, and the trash bin. It comes with a client that uses only the Python standard library (`scripts/caldav.py`), plus a bash + curl fallback (`scripts/caldav.sh`). |
 
 ## Using a skill
 
@@ -22,6 +22,8 @@ export NC_USER="alice"
 export NC_PASS="app-password"     # Nextcloud > Settings > Security > Devices & sessions
 python3 nextcloud-caldav/scripts/caldav.py discover
 python3 nextcloud-caldav/scripts/caldav.py events personal 2026-12-01 2026-12-08 --expand
+python3 nextcloud-caldav/scripts/caldav.py todos personal --overdue
+python3 nextcloud-caldav/scripts/caldav.py task personal "Renew passport" --due 2027-01-15 --priority 1
 ```
 
 Run `python3 nextcloud-caldav/scripts/caldav.py help` for all commands.

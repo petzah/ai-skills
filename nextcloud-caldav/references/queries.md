@@ -72,7 +72,24 @@ Every body has this skeleton:
 **Tasks due in a range:**
 ```xml
 <c:comp-filter name="VTODO">
-  <c:prop-filter name="DUE"><c:time-range start="20261201T000000Z" end="20261208T000000Z"/></c:prop-filter>
+  <c:prop-filter name="DUE"><c:time-range start="20261201T000000Z" end="20261207T235959Z"/></c:prop-filter>
+</c:comp-filter>
+```
+
+Nextcloud treats the `end` of a time-range inside a **prop-filter** as inclusive (a date-only `DUE;VALUE=DATE:20261208` matches `end="20261208T000000Z"`). To mean "due before X", send X minus one second, as `todos --before/--overdue` does. Either attribute can be left out: `end` alone means "due before". Tasks without DUE never match. A repeating task matches if any occurrence's due date is in the range.
+
+**Open tasks with a tag** (prop-filters in one comp-filter are ANDed). `text-match` is a substring test, so `party` also matches `partyplanning`. Check the exact tag in the result:
+```xml
+<c:comp-filter name="VTODO">
+  <c:prop-filter name="COMPLETED"><c:is-not-defined/></c:prop-filter>
+  <c:prop-filter name="CATEGORIES"><c:text-match collation="i;unicode-casemap">party</c:text-match></c:prop-filter>
+</c:comp-filter>
+```
+
+**Subtasks of a task:**
+```xml
+<c:comp-filter name="VTODO">
+  <c:prop-filter name="RELATED-TO"><c:text-match collation="i;octet">PARENT-UID</c:text-match></c:prop-filter>
 </c:comp-filter>
 ```
 

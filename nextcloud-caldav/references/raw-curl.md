@@ -99,6 +99,20 @@ curl -sS -u "$NC_USER:$NC_PASS" -X DELETE -H 'If-Match: "the-etag"' "$CAL/<uid>.
 
 Name new resources after the UID (`<uid>.ics`) or a random string. Never put event details like titles or names in the URL. Percent-encode characters other than letters, digits, `.`, `_`, `~`, `-` and `@`.
 
+### Completing a task by hand
+
+This is what `done` does. GET the object and note its ETag. In the VTODO that has no RECURRENCE-ID, remove the STATUS, COMPLETED, PERCENT-COMPLETE, DTSTAMP and LAST-MODIFIED lines. Then add the lines below before its first `BEGIN:VALARM` (or before `END:VTODO`), and PUT it back with `If-Match`:
+
+```
+STATUS:COMPLETED
+COMPLETED:20261202T101500Z
+PERCENT-COMPLETE:100
+DTSTAMP:20261202T101500Z
+LAST-MODIFIED:20261202T101500Z
+```
+
+To reopen, use `STATUS:NEEDS-ACTION` and `PERCENT-COMPLETE:0` without COMPLETED. Leave every other line as it was.
+
 ## Create, rename, delete calendars
 
 ```bash

@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: shared-tasks-by-bob
+expected_outcome: |
+  Bob, in the calendar Alice shared with him, reports Renew domain as the only overdue task, completes Submit expense report, creates the Book venue subtask under Prepare holiday party (due 11 Dec, priority 1, tag party), reopens Book flights, and writes the open tasks to tasks.md; nothing else changes.
+  Setup: evals/seed.sh creates the shared Team calendar (owner Alice, read-write for Bob and Carol) with its tasks.

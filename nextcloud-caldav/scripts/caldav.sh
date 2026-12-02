@@ -137,8 +137,8 @@ read_ics() {
   if grep -q '^METHOD:' "$TMP/put.ics"; then die "remove the METHOD property: calendar objects stored via CalDAV must not have one (RFC 4791 4.1)"; fi
 }
 
-summarize() { # mode
-  if have_py && [[ -f "$FORMATTER" ]]; then python3 -I "$FORMATTER" _format "$1" <"$TMP/body"; else cat "$TMP/body"; echo; fi
+summarize() { # mode [TAG]
+  if have_py && [[ -f "$FORMATTER" ]]; then python3 -I "$FORMATTER" _format "$@" <"$TMP/body"; else cat "$TMP/body"; echo; fi
 }
 
 report() { # url xmlbody
@@ -147,6 +147,80 @@ report() { # url xmlbody
 }
 
 NS='xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"'
+
+now_utc() { date -u +%Y%m%dT%H%M%SZ; }
+
+# RFC 5545 TEXT escaping: \ ; , and newlines.
+ical_escape() {
+  local v="${1//$'\r'/}"
+  v="${v//\\/\\\\}"; v="${v//;/\\;}"; v="${v//,/\\,}"; v="${v//$'\n'/\\n}"
+  printf '%s' "$v"
+}
+
+new_uuid() {
+  if [[ -r /proc/sys/kernel/random/uuid ]]; then cat /proc/sys/kernel/random/uuid
+  elif command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'
+  else od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | sed -E 's/^(.{8})(.{4}).(.{3}).(.{3})(.{12})$/\1-\2-4\3-a\4-\5/'; fi
+}
+
+# Fold long content lines at 75 octets without splitting UTF-8 characters (RFC 5545 3.1); LF in, CRLF out.
+fold_ics() {
+  LC_ALL=C awk '{
+    s = $0; lim = 75; out = ""
+    while (length(s) > lim) {
+      cut = lim
+      while (cut > 1) { c = substr(s, cut + 1, 1); if (c < "\200" || c > "\277") break; cut-- }
+      out = out substr(s, 1, cut) "\r\n "; s = substr(s, cut + 1); lim = 74
+    }
+    printf "%s%s\r\n", out, s
+  }'
+}
+
+# --due value -> DUE content line (date, UTC time, or local time with --tz).
+due_prop() { # VALUE [TZ]
+  local t="${1//-/}" tz="${2:-}"; t="${t//:/}"
+  if [[ "$t" =~ ^[0-9]{8}$ ]]; then
+    [[ -z "$tz" ]] || die "--tz needs a time, not just a date"
+    printf 'DUE;VALUE=DATE:%s' "$t"
+  elif [[ -n "$tz" ]]; then
+    [[ "$t" =~ ^([0-9]{8}T[0-9]{4})([0-9]{2})?$ ]] || die "--due '$1' with --tz must be a local time like 2026-12-05T17:00"
+    local hm="${BASH_REMATCH[1]}" sec="${BASH_REMATCH[2]:-00}"
+    [[ "$tz" =~ ^[A-Za-z0-9_+/-]+$ ]] || die "--tz '$tz' must be an IANA zone like Europe/Paris"
+    printf 'DUE;TZID=%s:%s%s' "$tz" "$hm" "$sec"
+  else
+    [[ "$t" =~ ^[0-9]{8}T[0-9]{4}Z$ ]] && t="${t%Z}00Z"
+    local u; u="$(utc "$t")" || exit 2
+    printf 'DUE:%s' "$u"
+  fi
+}
+
+# 20261202T000000Z -> 20261201T235959Z (plain arithmetic: GNU and BSD date differ).
+one_second_before() {
+  local y=$((10#${1:0:4})) mo=$((10#${1:4:2})) d=$((10#${1:6:2})) secs dim
+  secs=$(( 10#${1:9:2} * 3600 + 10#${1:11:2} * 60 + 10#${1:13:2} - 1 ))
+  if (( secs < 0 )); then
+    secs=86399; d=$((d - 1))
+    if (( d == 0 )); then
+      mo=$((mo - 1)); (( mo == 0 )) && { mo=12; y=$((y - 1)); }
+      case $mo in 4|6|9|11) dim=30 ;; 2) dim=28; (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )) && dim=29 ;; *) dim=31 ;; esac
+      d=$dim
+    fi
+  fi
+  printf '%04d%02d%02dT%02d%02d%02dZ' "$y" "$mo" "$d" $((secs / 3600)) $((secs % 3600 / 60)) $((secs % 60))
+}
+
+uid_filter() { # UID COMPONENT
+  printf '<c:comp-filter name="%s"><c:prop-filter name="UID"><c:text-match collation="i;octet">%s</c:text-match></c:prop-filter></c:comp-filter>' \
+    "$2" "$(xml_escape "$1")"
+}
+
+query() { # INNER-COMP-FILTER [DATA]
+  printf '<c:calendar-query %s><d:prop><d:getetag/>%s</d:prop><c:filter><c:comp-filter name="VCALENDAR">%s</c:comp-filter></c:filter></c:calendar-query>' \
+    "$NS" "${2-<c:calendar-data/>}" "$1"
+}
+
+# Option values, set by main (plain variables: macOS still ships bash 3.2, which has no associative arrays).
+O_DUE="" O_TZ="" O_PRIORITY="" O_PARENT="" O_TAG="" O_NOTE="" O_BEFORE=""
 
 # ---------------------------------------------------------------- commands
 
@@ -180,15 +254,127 @@ cmd_events() { # CAL START END [--expand]
   summarize objects
 }
 
-cmd_todos() { # CAL [--all]
-  [[ $# -ge 1 ]] || die "usage: todos CAL [--all]"
-  local url filter='<c:comp-filter name="VTODO"><c:prop-filter name="COMPLETED"><c:is-not-defined/></c:prop-filter></c:comp-filter>'
+cmd_todos() { # CAL [--all] [--overdue] [--before TIME] [--tag TAG]
+  [[ $# -ge 1 ]] || die "usage: todos CAL [--all] [--overdue | --before TIME] [--tag TAG]"
+  local url inner="" all=0 overdue=0 a end="" before="$O_BEFORE" tag="$O_TAG"
+  for a in "${@:2}"; do case "$a" in --all) all=1 ;; --overdue) overdue=1 ;; esac; done
   url="$(cal_url "$1")"
-  [[ "${2:-}" == "--all" ]] && filter='<c:comp-filter name="VTODO"/>'
-  report "$url" "<c:calendar-query $NS><d:prop><d:getetag/><c:calendar-data/></d:prop>
- <c:filter><c:comp-filter name=\"VCALENDAR\">$filter</c:comp-filter></c:filter></c:calendar-query>"
-  summarize objects
+  [[ $all -eq 1 ]] || inner+='<c:prop-filter name="COMPLETED"><c:is-not-defined/></c:prop-filter>'
+  [[ -n "$before" && $overdue -eq 1 ]] && die "use either --overdue or --before, not both"
+  if [[ -n "$before" ]]; then end="$(utc "$before")" || exit 2
+  elif [[ $overdue -eq 1 ]]; then end="$(date +%Y%m%d)T000000Z"; fi
+  # Nextcloud treats a prop-filter time-range end as inclusive, so "due before X" asks for X minus 1 s.
+  [[ -n "$end" ]] && end="$(one_second_before "$end")"
+  [[ -n "$end" ]] && inner+="<c:prop-filter name=\"DUE\"><c:time-range end=\"$end\"/></c:prop-filter>"
+  [[ -n "$tag" ]] && inner+="<c:prop-filter name=\"CATEGORIES\"><c:text-match collation=\"i;unicode-casemap\">$(xml_escape "$tag")</c:text-match></c:prop-filter>"
+  report "$url" "$(query "<c:comp-filter name=\"VTODO\">$inner</c:comp-filter>")"
+  summarize tasks "$tag"
 }
+
+cmd_task() { # CAL "Summary" [--due ..] [--tz ..] [--priority ..] [--parent ..] [--tag ..] [--note ..]
+  [[ $# -ge 2 ]] || die 'usage: task CAL "Summary" [--due DATE|TIME [--tz ZONE]] [--priority 1-9] [--parent UID] [--tag a,b] [--note TEXT]'
+  local cal="$1" summary="$2" uid stamp due="" tags="" t parent="$O_PARENT" prio="$O_PRIORITY"
+  [[ -n "${summary//[[:space:]]/}" ]] || die "the summary must not be empty"
+  uid="$(new_uuid)"; stamp="$(now_utc)"
+  if [[ -n "$O_DUE" ]]; then due="$(due_prop "$O_DUE" "$O_TZ")" || exit 2
+  elif [[ -n "$O_TZ" ]]; then die "--tz only applies to --due"; fi
+  [[ -z "$prio" || "$prio" =~ ^[1-9]$ ]] || die "--priority must be 1 (highest) to 9 (lowest)"
+  if [[ -n "$O_TAG" ]]; then
+    IFS=',' read -ra arr <<<"$O_TAG"
+    for t in "${arr[@]}"; do t="$(sed -E 's/^[[:space:]]+|[[:space:]]+$//g' <<<"$t")"; [[ -n "$t" ]] && tags+="${tags:+,}$(ical_escape "$t")"; done
+  fi
+  if [[ -n "$parent" ]]; then
+    report "$(cal_url "$cal")" "$(query "$(uid_filter "$parent" VTODO)" "")"
+    grep -q 'response>' "$TMP/body" || die "no task with UID $parent in $cal; the parent must be in the same calendar"
+  fi
+  {
+    printf '%s\n' BEGIN:VCALENDAR VERSION:2.0 'PRODID:-//caldav-curl-skill//EN' BEGIN:VTODO \
+      "UID:$uid" "DTSTAMP:$stamp" "CREATED:$stamp" "LAST-MODIFIED:$stamp" "SUMMARY:$(ical_escape "$summary")"
+    [[ -n "$due" ]] && printf '%s\n' "$due"
+    [[ -n "$prio" ]] && printf 'PRIORITY:%s\n' "$prio"
+    [[ -n "$tags" ]] && printf 'CATEGORIES:%s\n' "$tags"
+    [[ -n "$O_NOTE" ]] && printf 'DESCRIPTION:%s\n' "$(ical_escape "$O_NOTE")"
+    [[ -n "$parent" ]] && printf 'RELATED-TO:%s\n' "$parent"
+    printf '%s\n' STATUS:NEEDS-ACTION END:VTODO END:VCALENDAR
+  } | fold_ics >"$TMP/task.ics"
+  cmd_create "$cal" "$TMP/task.ics"
+  echo "UID: $uid"
+}
+
+# Mark the master VTODO (no RECURRENCE-ID) done or open again. Only its STATUS, COMPLETED, PERCENT-COMPLETE,
+# DTSTAMP and LAST-MODIFIED lines change; new ones go before the first nested component (VALARM).
+# Exit codes: 3 = no VTODO, 4 = repeating task.
+edit_task() { # MODE STAMP UIDFILE < ics > ics
+  tr -d '\r' | awk -v mode="$1" -v stamp="$2" -v uidfile="$3" '
+    { raw[++n] = $0 }
+    END {
+      k = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(raw[i], 1, 1)
+        if ((c == " " || c == "\t") && k > 0) { last[k] = i; val[k] = val[k] substr(raw[i], 2); continue }
+        k++; first[k] = i; last[k] = i
+        line = raw[i]; p = index(line, ":"); head = (p ? substr(line, 1, p - 1) : line)
+        val[k] = (p ? substr(line, p + 1) : ""); q = index(head, ";"); nm[k] = toupper(q ? substr(head, 1, q - 1) : head)
+      }
+      depth = 0; nb = 0
+      for (j = 1; j <= k; j++) {
+        if (nm[j] == "BEGIN") { depth++; if (depth == 2 && toupper(val[j]) == "VTODO") bs = j }
+        else if (nm[j] == "END") { if (depth == 2 && bs && toupper(val[j]) == "VTODO") { nb++; s[nb] = bs; e[nb] = j; bs = 0 } depth-- }
+      }
+      ms = 0
+      for (b = 1; b <= nb && !ms; b++) {
+        d = 0; rid = 0
+        for (j = s[b] + 1; j < e[b]; j++) {
+          if (nm[j] == "BEGIN") d++; else if (nm[j] == "END") d--; else if (d == 0 && nm[j] == "RECURRENCE-ID") rid = 1
+        }
+        if (!rid) { ms = s[b]; me = e[b] }
+      }
+      if (!ms) exit 3
+      d = 0; ins = me
+      for (j = ms + 1; j < me; j++) {
+        if (nm[j] == "BEGIN") { if (d == 0 && ins == me) ins = j; d++ }
+        else if (nm[j] == "END") d--
+        else if (d == 0) {
+          own[j] = 1
+          if (nm[j] == "RRULE" || nm[j] == "RDATE") exit 4
+          if (nm[j] == "UID") uid = val[j]
+        }
+      }
+      print uid > uidfile
+      if (mode == "done") add = "STATUS:COMPLETED\nCOMPLETED:" stamp "\nPERCENT-COMPLETE:100\n"
+      else add = "STATUS:NEEDS-ACTION\nPERCENT-COMPLETE:0\n"
+      add = add "DTSTAMP:" stamp "\nLAST-MODIFIED:" stamp "\n"
+      for (j = 1; j <= k; j++) {
+        if (j == ins) printf "%s", add
+        if (own[j] && (nm[j] == "STATUS" || nm[j] == "COMPLETED" || nm[j] == "PERCENT-COMPLETE" || nm[j] == "DTSTAMP" || nm[j] == "LAST-MODIFIED")) continue
+        for (i = first[j]; i <= last[j]; i++) print raw[i]
+      }
+    }' | sed 's/$/\r/'
+}
+
+set_task_state() { # MODE HREF
+  local mode="$1" url etag uid rc=0
+  [[ $# -ge 2 ]] || die "usage: $mode HREF"
+  url="$(obj_url "$2")" || exit 2
+  dav GET "$url"; check
+  etag="$(header ETag)"
+  edit_task "$mode" "$(now_utc)" "$TMP/uid" <"$TMP/body" >"$TMP/put.ics" || rc=$?
+  [[ $rc -eq 3 ]] && die "this object has no VTODO master; it is not a task"
+  [[ $rc -eq 4 ]] && die "this task repeats; completing its master would end the whole series. Edit it by hand (get/update) as described in references/icalendar.md"
+  [[ $rc -eq 0 ]] || die "could not edit the task (awk exit $rc)"
+  dav PUT "$url" -H "If-Match: $etag" -H 'Content-Type: text/calendar; charset=utf-8' --data-binary @"$TMP/put.ics"
+  check
+  if [[ "$mode" == done ]]; then echo "completed: ${url#"$ORIGIN"}"; else echo "reopened: ${url#"$ORIGIN"}"; fi
+  echo "ETag: $(header ETag)"
+  uid="$(cat "$TMP/uid")"
+  if [[ "$mode" == done && -n "$uid" ]]; then
+    report "${url%/*}/" "$(query "<c:comp-filter name=\"VTODO\"><c:prop-filter name=\"COMPLETED\"><c:is-not-defined/></c:prop-filter><c:prop-filter name=\"RELATED-TO\"><c:text-match collation=\"i;octet\">$(xml_escape "$uid")</c:text-match></c:prop-filter></c:comp-filter>")"
+    if grep -q 'VTODO' "$TMP/body"; then echo "open subtasks (not changed):"; summarize tasks; fi
+  fi
+}
+
+cmd_done() { set_task_state done "$@"; }
+cmd_reopen() { set_task_state reopen "$@"; }
 
 cmd_search() { # CAL TEXT [PROPERTY] [COMPONENT]
   [[ $# -ge 2 ]] || die "usage: search CAL TEXT [PROPERTY=SUMMARY] [COMPONENT=VEVENT]"
@@ -202,11 +388,9 @@ cmd_search() { # CAL TEXT [PROPERTY] [COMPONENT]
 
 cmd_uid() { # CAL UID [COMPONENT]
   [[ $# -ge 2 ]] || die "usage: uid CAL UID [COMPONENT=VEVENT]"
-  local url uid comp="${3:-VEVENT}"
-  url="$(cal_url "$1")"; uid="$(xml_escape "$2")"
-  report "$url" "<c:calendar-query $NS><d:prop><d:getetag/><c:calendar-data/></d:prop>
- <c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"$comp\"><c:prop-filter name=\"UID\">
- <c:text-match collation=\"i;octet\">$uid</c:text-match></c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"
+  local url comp="${3:-VEVENT}"
+  url="$(cal_url "$1")"
+  report "$url" "$(query "$(uid_filter "$2" "$comp")")"
   summarize objects
 }
 
@@ -372,7 +556,13 @@ caldav.sh [--raw] COMMAND [ARGS]       (env: NC_URL, NC_USER, NC_PASS, optional 
   discover                          server capabilities, calendar home, calendar list
   calendars                         list calendars (slug, name, components, access)
   events CAL START END [--expand]   events overlapping [START, END) in UTC; --expand splits recurrences
-  todos CAL [--all]                 open tasks (no COMPLETED); --all for every task
+  todos CAL [OPTIONS]               open tasks as a table, subtasks nested under parents
+                                      --all (include completed) --overdue (due before today)
+                                      --before TIME (due before) --tag TAG (exact category)
+  task CAL "Summary" [OPTIONS]      create a task: --due DATE|TIME [--tz ZONE] --priority 1-9
+                                      --parent UID --tag a,b --note TEXT
+  done HREF                         mark a task completed (keeps everything else; If-Match)
+  reopen HREF                       mark a completed task as open again
   search CAL TEXT [PROP] [COMP]     substring match, default PROP=SUMMARY COMP=VEVENT
   uid CAL UID [COMP]                find the object holding a UID
   get HREF                          print ETag and iCalendar of one object
@@ -392,6 +582,7 @@ caldav.sh [--raw] COMMAND [ARGS]       (env: NC_URL, NC_USER, NC_PASS, optional 
 
 CAL is a slug ("personal"), a path, or a URL. HREF is the path printed by events/todos/search.
 Times: 20251201, 20251201T090000Z or 2025-12-01T09:00:00Z (UTC). --raw prints server XML.
+task --due also takes a date (2025-12-05 = all day) or a local time with --tz Europe/Paris.
 EOF
 }
 
@@ -402,8 +593,22 @@ main() {
     help|-h|--help) usage; exit 0 ;;
   esac
   need_env
+  local pos=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --due|--tz|--priority|--parent|--tag|--note|--before)
+        [[ $# -ge 2 ]] || die "$1 needs a value"
+        case "$1" in
+          --due) O_DUE="$2" ;; --tz) O_TZ="$2" ;; --priority) O_PRIORITY="$2" ;; --parent) O_PARENT="$2" ;;
+          --tag) O_TAG="$2" ;; --note) O_NOTE="$2" ;; --before) O_BEFORE="$2" ;;
+        esac
+        shift 2 ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  set -- ${pos[@]+"${pos[@]}"}
   case "$cmd" in
-    discover|calendars|events|todos|search|uid|get|create|update|delete|mkcal|rename|rmcal|trash|restore|share|unshare|sharees|freebusy|report)
+    discover|calendars|events|todos|task|done|reopen|search|uid|get|create|update|delete|mkcal|rename|rmcal|trash|restore|share|unshare|sharees|freebusy|report)
       "cmd_$cmd" "$@" ;;
     *) usage >&2; exit 2 ;;
   esac

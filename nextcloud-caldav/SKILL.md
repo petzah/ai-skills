@@ -1,6 +1,6 @@
 ---
 name: nextcloud-caldav
-description: Read and change a Nextcloud calendar over CalDAV using a bundled Python (standard library only) or curl client - list calendars, find events in a date range, search, create, reschedule, cancel or delete events, manage tasks/to-dos, create, rename, delete or share calendars (read-write or read-only, with users or groups), work in calendars other people shared with you, and restore deleted items from the trash bin. Use this whenever the user wants anything done in their Nextcloud calendar or tasks ("what's on my calendar next week", "book a meeting Tuesday at 3", "move my dentist appointment", "mark the report task done", "make a new calendar for the team", "share it with Bob and Carol", "add this to our shared team calendar"), or mentions CalDAV, remote.php/dav, .ics objects on a Nextcloud server, or automating a Nextcloud calendar from a script, even if they don't say "CalDAV" or "curl".
+description: Read and change a Nextcloud calendar over CalDAV using a bundled Python (standard library only) or curl client - list calendars, find events in a date range, search, create, reschedule, cancel or delete events, manage tasks/to-dos (open or overdue lists, due dates, priorities, tags, subtasks, done/reopen), create, rename, delete or share calendars (read-write or read-only, with users or groups), work in calendars other people shared with you, and restore deleted items from the trash bin. Use this whenever the user wants anything done in their Nextcloud calendar or tasks ("what's on my calendar next week", "book a meeting Tuesday at 3", "move my dentist appointment", "mark the report task done", "what's overdue?", "add a subtask under the party task", "share the team calendar with Bob and Carol"), or mentions CalDAV, remote.php/dav, .ics objects on a Nextcloud server, or automating a Nextcloud calendar from a script, even if they don't say "CalDAV" or "curl".
 compatibility: Needs network access to the Nextcloud server and Python 3.8+ (standard library only, scripts/caldav.py). Falls back to bash + curl (scripts/caldav.sh) where Python is missing. Works in any agent harness that can run shell commands.
 ---
 
@@ -60,7 +60,9 @@ These work the same with `scripts/caldav.sh`.
 ```
 python3 scripts/caldav.py calendars                         # SLUG NAME COMPONENTS ACCESS COLOR HREF
 python3 scripts/caldav.py events CAL START END [--expand]   # events overlapping [START, END)
-python3 scripts/caldav.py todos CAL [--all]                 # open tasks (or all)
+python3 scripts/caldav.py todos CAL [--all] [--overdue | --before TIME] [--tag TAG]   # task table
+python3 scripts/caldav.py task CAL "Summary" [--due D] [--tz ZONE] [--priority 1-9] [--parent UID] [--tag a,b] [--note TEXT]
+python3 scripts/caldav.py done HREF | reopen HREF         # complete / reopen a task safely
 python3 scripts/caldav.py search CAL TEXT [PROP] [COMP]     # substring match, case-insensitive
 python3 scripts/caldav.py uid CAL UID [COMP]                # find the object holding a UID
 python3 scripts/caldav.py get HREF                          # ETag + full iCalendar
@@ -89,7 +91,7 @@ python3 scripts/caldav.py report CAL FILE|-                 # custom REPORT XML 
 
 - **Agenda for a period:** `events personal 2026-12-01 2026-12-08`. A recurring event is returned once, as its master with RRULE, if *any* occurrence overlaps the range. Add `--expand` to get one VEVENT per occurrence, in UTC, with a `RECURRENCE-ID`. Use that when you need to say what happens on which day.
 - **Which calendar?** If the user doesn't name one, run `calendars` first. Query every calendar that holds VEVENTs; don't assume `personal`.
-- **Tasks** are VTODOs. They usually live in a calendar whose COMPONENTS include VTODO. `todos` lists the ones without a COMPLETED property.
+- **Tasks:** see §7.
 - **Finding a specific event:** `search CAL "dentist"` matches SUMMARY by default. Pass another property as the third argument (`LOCATION`, `DESCRIPTION`) and `VTODO` as the fourth to search tasks.
 - Listings show the key properties. Use `get HREF` for the full object, including description, alarms and attendees.
 
@@ -136,7 +138,7 @@ CalDAV has no partial update; you replace the whole object. ETags make that safe
 2. Edit that text. Change only what the user asked for, and keep every other line: alarms, X- properties, attendees, overrides. Regenerating the object from scratch silently destroys data other apps put there.
 3. Set `DTSTAMP` to now. When you change the time or date, add or increment `SEQUENCE`.
 4. Run `update HREF FILE ETAG` with the file holding the edited object minus the `ETag:` header line. Use the ETag exactly as printed, quotes included (`'"abc123"'`).
-5. On **412**, someone changed the object in the meantime (on shared calendars this is common, see §7). Fetch it again, re-apply the edit and retry. Don't fall back to `--force` unless the user explicitly accepts overwriting the other change.
+5. On **412**, someone changed the object in the meantime (on shared calendars this is common, see §8). Fetch it again, re-apply the edit and retry. Don't fall back to `--force` unless the user explicitly accepts overwriting the other change.
 
 **Recurring events:**
 
@@ -146,11 +148,43 @@ CalDAV has no partial update; you replace the whole object. ETags make that safe
 
 Both edits go in the same object; see `references/icalendar.md`.
 
-**Completing a task:** set `STATUS:COMPLETED`, `COMPLETED:<now UTC>` and `PERCENT-COMPLETE:100`. To reopen it, remove COMPLETED and set STATUS back to NEEDS-ACTION.
-
 **Deleting:** `delete HREF ETAG`. Confirm with the user before deleting anything they didn't name precisely, and before `rmcal` every time. A calendar deletion removes all its events. Deletions go to Nextcloud's trash bin, which is kept for 30 days by default. `trash` lists what's there and `restore HREF` brings items back. Mention this when you delete something, so the user knows it can be undone.
 
-## 7. Shared calendars
+## 7. Tasks
+
+Tasks are VTODO objects. They follow the same CalDAV rules as events and live in any calendar whose COMPONENTS include VTODO (the Nextcloud Tasks app shows them). The task commands cover the common requests without hand-written iCalendar:
+
+```
+python3 scripts/caldav.py todos team                    # open tasks
+python3 scripts/caldav.py todos team --overdue          # open and due before today
+python3 scripts/caldav.py todos team --before 2026-12-10 --tag party
+python3 scripts/caldav.py todos team --all              # include completed ones
+```
+
+The output is a table: `DUE PRI STATUS SUMMARY TAGS HREF UID`. It's sorted by due date (undated last), and subtasks are indented under their parent with `- `. `STATUS` can say `IN-PROCESS 40%` or `(repeats)`. `--tag` matches one whole category, case-insensitively. Use the HREF for `done`/`reopen`/`get` and the UID for `--parent`.
+
+**Creating:**
+
+```bash
+python3 scripts/caldav.py task team "Book venue" --due 2026-12-11 --priority 1 --tag party \
+  --parent task-party@example.com --note "Capacity 40"
+```
+
+- `--due 2026-12-11` is a date (due that day). `--due 2026-12-11T17:00 --tz Europe/London` is a local time. `--due 2026-12-11T17:00:00Z` is UTC.
+- `--priority` runs from 1 (highest) to 9 (lowest). If the user says "high", use 1; "medium" is 5 and "low" is 9.
+- `--parent UID` makes it a subtask (RELATED-TO). The parent must be in the same calendar, and the script checks that it exists.
+- The script escapes the text, generates the UID and prints the href, ETag and UID.
+
+For anything else (reminders, start dates, recurrence), write the VTODO yourself with `create`. See `references/icalendar.md` §6.
+
+**Completing and reopening:** `done HREF` sets STATUS:COMPLETED, COMPLETED and PERCENT-COMPLETE:100. `reopen HREF` removes COMPLETED and sets STATUS:NEEDS-ACTION and PERCENT-COMPLETE:0. Both fetch the task, change only those lines (plus DTSTAMP/LAST-MODIFIED), keep everything else, and save with `If-Match`. On a 412, run the command again.
+
+- `done` lists the task's subtasks that are still open, and leaves them alone. Tell the user and ask whether those should be closed too.
+- `done` refuses a **repeating** task (RRULE), because completing the master would end the whole series. To finish one occurrence, add an override as for events (§6) with `STATUS:COMPLETED`, or ask the user what they intend.
+- Deleting a parent task leaves its subtasks in place, so they show up as top-level tasks. Ask whether they should go too.
+- To find a task by name, use `todos` (or `search CAL "text" SUMMARY VTODO`) and match the SUMMARY. If several tasks match, ask which one.
+
+## 8. Shared calendars
 
 A calendar can be shared with other users or groups, read-write (`rw`) or read-only (`ro`). Everyone then works on the *same* events. Owner and sharees use the same commands; only the paths differ.
 
@@ -182,20 +216,20 @@ When the owner runs `rmcal`, the calendar is deleted for everyone and goes to th
 
 When acting for several users (e.g. "Bob adds X, Carol moves Y"), run each step with that user's own `NC_USER`/`NC_PASS` and their own slug. Unset `NC_CAL_HOME` between users, or set it to that user's home. Otherwise requests go to the wrong user's paths.
 
-## 8. Errors
+## 9. Errors
 
 | Status | Meaning on Nextcloud | What to do |
 |---|---|---|
 | 401 | Bad user or app password | Stop and check credentials (repeated failures cause throttling) |
 | 403 + `supported-calendar-component` | Wrong type for this calendar, e.g. a VEVENT in a tasks-only calendar | Pick a calendar whose COMPONENTS include it |
 | 400 "uid already exists" | Another object in this calendar has that UID | `uid CAL UID` to find it and update that object instead |
-| 404 | Wrong href or calendar slug, **or** a write to a read-only shared calendar | List again and use the printed href; check ACCESS (§7) |
+| 404 | Wrong href or calendar slug, **or** a write to a read-only shared calendar | List again and use the printed href; check ACCESS (§8) |
 | 403 on `share`/`unshare` | You aren't the calendar's owner | Ask the owner to change the sharing |
-| 412 | ETag no longer matches, or `create` hit an existing name | Fetch again and retry (see §6) |
+| 412 | ETag no longer matches, or `create` hit an existing name | Fetch again and retry (see §6). For `done`/`reopen`, run the command again |
 | 415 / 400 on PUT | Malformed iCalendar | Check BEGIN/END pairs, required properties and escaping |
 | 207 on `mkcal` | One property was rejected, so nothing was created | Read the per-property status in `--raw` output |
 
-## 9. Without the scripts
+## 10. Without the scripts
 
 If the harness can't run either script, or you need something they don't cover, use curl directly. `references/raw-curl.md` has every request with headers and bodies. The core pattern is:
 

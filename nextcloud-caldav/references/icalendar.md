@@ -125,12 +125,25 @@ END:VTODO
 END:VCALENDAR
 ```
 
-- A date-only due date: `DUE;VALUE=DATE:20261205`.
-- PRIORITY runs from 1 (highest) to 9 (lowest); 0 or absent means undefined.
-- **Complete:** set `STATUS:COMPLETED`, add `COMPLETED:20261204T163000Z` (UTC) and `PERCENT-COMPLETE:100`.
-- **In progress:** `STATUS:IN-PROCESS` and `PERCENT-COMPLETE:40`.
-- **Subtask:** add `RELATED-TO:<parent UID>` to the child task. This is how the Nextcloud Tasks app nests tasks.
-- **Tags:** `CATEGORIES:work,urgent`.
+`scripts/caldav.py task` writes this form for you. Write it by hand when you need more than it offers.
+
+- **Due date:** `DUE;VALUE=DATE:20261205` is a date only. A VTODO may have `DTSTART` (when work starts) plus either `DUE` or `DURATION`, but never both. When DTSTART and DUE are both present, they must be the same value type (both dates or both date-times).
+- **Priority:** runs from 1 (highest) to 9 (lowest); 0 or absent means undefined. The Nextcloud Tasks app treats 1-4 as high, 5 as medium and 6-9 as low.
+- **Subtask:** `RELATED-TO:<parent UID>` in the child. RELTYPE defaults to PARENT, which is how the Nextcloud Tasks app nests tasks. Put the parent and child in the same calendar. Deleting a parent doesn't delete its children on the server.
+- **Tags:** `CATEGORIES:work,urgent`. It's one property with comma-separated values, and the Tasks app shows them as tags. Escape a comma inside a tag as `\,`.
+- **Reminder:** a VALARM with `TRIGGER;RELATED=END:-PT1H` fires an hour before DUE (see §5).
+- **Repeating task:** `RRULE` needs `DTSTART`. Completing one occurrence means adding an override VTODO with `RECURRENCE-ID` (the occurrence's DTSTART) and `STATUS:COMPLETED`, as for events in §4. Setting COMPLETED on the master ends the series, which is why `done` refuses repeating tasks.
+
+**Status values:**
+
+| State | Lines |
+|---|---|
+| Open | `STATUS:NEEDS-ACTION` (PERCENT-COMPLETE absent or 0) |
+| In progress | `STATUS:IN-PROCESS` and `PERCENT-COMPLETE:40` |
+| Done | `STATUS:COMPLETED`, `COMPLETED:20261204T163000Z` (UTC, required to be UTC) and `PERCENT-COMPLETE:100` |
+| Cancelled | `STATUS:CANCELLED` |
+
+`done`/`reopen` switch between the first and third rows. Listings treat a task as open while it has no COMPLETED property.
 
 ## 7. Syntax rules
 

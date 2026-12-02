@@ -10,10 +10,13 @@ Same commands and output as caldav.sh. Credentials come from the environment:
 Run `caldav.py help` for the command list. Requires Python 3.8+.
 """
 import base64
+import calendar
 import os
 import re
 import secrets
 import sys
+import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -172,6 +175,133 @@ def fmt_objects(root):
     return "\n".join(out) + "\n"
 
 
+def ical_unescape(v):
+    """Undo RFC 5545 TEXT escaping (backslash n , ; backslash)."""
+    return re.sub(r"\\([nN,;\\])", lambda m: "\n" if m.group(1) in "nN" else m.group(1), v)
+
+
+def split_prop(line):
+    """'DUE;TZID=Europe/Paris:20261205T170000' -> ('DUE', {'TZID': 'Europe/Paris'}, '20261205T170000')."""
+    head, _, value = line.partition(":")
+    # a ':' inside a quoted parameter value belongs to the head
+    while head.count('"') % 2 and _:
+        more, _, value = value.partition(":")
+        head += ":" + more
+    parts = head.split(";")
+    params = {}
+    for p in parts[1:]:
+        k, _, v = p.partition("=")
+        params[k.upper()] = v.strip('"')
+    return parts[0].upper(), params, value
+
+
+def split_list(v):
+    """Split a comma-separated TEXT list on unescaped commas."""
+    return [ical_unescape(x) for x in re.split(r"(?<!\\),", v) if x]
+
+
+def task_masters(data):
+    """Yield one dict per VTODO master (no RECURRENCE-ID) in an iCalendar text."""
+    cur, depth = None, 0
+    for line in unfold(data):
+        name, params, value = split_prop(line)
+        if name == "BEGIN":
+            depth += 1
+            if value.upper() == "VTODO" and cur is None:
+                cur, depth = {"cats": [], "parent": "", "depth": depth}, depth
+            continue
+        if name == "END":
+            if cur is not None and depth == cur["depth"] and value.upper() == "VTODO":
+                if not cur.get("RECURRENCE-ID"):
+                    yield cur
+                cur = None
+            depth -= 1
+            continue
+        if cur is None or depth != cur["depth"]:
+            continue  # outside a VTODO, or inside its VALARM
+        if name == "CATEGORIES":
+            cur["cats"] += split_list(value)
+        elif name == "RELATED-TO":
+            if params.get("RELTYPE", "PARENT").upper() == "PARENT":
+                cur["parent"] = value
+        elif name == "DUE":
+            cur["DUE"] = (params, value)
+        else:
+            cur[name] = value
+
+
+def due_text(due):
+    """Human form of a DUE value, plus a sort key."""
+    if not due:
+        return "-", "99999999T999999"
+    params, v = due
+    d = f"{v[0:4]}-{v[4:6]}-{v[6:8]}"
+    if len(v) < 15:
+        return d, v[:8] + "T000000"
+    t = f"{d} {v[9:11]}:{v[11:13]}"
+    if v.endswith("Z"):
+        t += "Z"
+    elif params.get("TZID"):
+        t += " " + params["TZID"]
+    return t, v[:15]
+
+
+def fmt_tasks(root, tag=""):
+    tasks = []
+    for resp in root.findall(D + "response"):
+        href = resp.findtext(D + "href") or ""
+        data = ""
+        for prop in ok_props(resp):
+            data = prop.findtext(C + "calendar-data") or data
+        for t in task_masters(data):
+            if tag and tag.lower() not in (c.lower() for c in t["cats"]):
+                continue  # the server matches substrings; keep exact tag matches only
+            t["href"] = href
+            tasks.append(t)
+    if not tasks:
+        return "(no tasks)\n"
+    by_uid = {t.get("UID", ""): t for t in tasks}
+    kids = {}
+    roots = []
+    for t in tasks:
+        p = t["parent"]
+        if p and p in by_uid and p != t.get("UID"):
+            kids.setdefault(p, []).append(t)
+        else:
+            roots.append(t)
+
+    def key(t):
+        return (due_text(t.get("DUE"))[1], ical_unescape(t.get("SUMMARY", "")).lower())
+
+    out = ["DUE\tPRI\tSTATUS\tSUMMARY\tTAGS\tHREF\tUID"]
+    seen = set()
+
+    def walk(t, level):
+        uid = t.get("UID", "")
+        if id(t) in seen:
+            return
+        seen.add(id(t))
+        status = t.get("STATUS", "COMPLETED" if t.get("COMPLETED") else "NEEDS-ACTION").upper()
+        pct = t.get("PERCENT-COMPLETE", "")
+        if pct and status != "COMPLETED" and pct not in ("0", "100"):
+            status += f" {pct}%"
+        if t.get("RRULE"):
+            status += " (repeats)"
+        prio = t.get("PRIORITY", "")
+        summary = ical_unescape(t.get("SUMMARY", "")).replace("\t", " ").replace("\n", " ")
+        indent = "  " * level + ("- " if level else "")
+        out.append("\t".join((due_text(t.get("DUE"))[0], prio if prio not in ("", "0") else "-",
+                              status, indent + summary, ",".join(t["cats"]) or "-", t["href"], uid)))
+        for c in sorted(kids.get(uid, []), key=key):
+            walk(c, level + 1)
+
+    for t in sorted(roots, key=key):
+        walk(t, 0)
+    n = len(tasks)
+    out.append(f"({n} task{'s' if n != 1 else ''})")
+    return "\n".join(out) + "\n"
+
+
 def fmt_sharees(root):
     rows = []
     for user in root.iter(OC + "user"):
@@ -185,17 +315,17 @@ def fmt_sharees(root):
     return "SHAREE\tACCESS\tNAME\n" + "\n".join(rows) + "\n"
 
 
-FORMATTERS = {"calendars": fmt_calendars, "objects": fmt_objects,
+FORMATTERS = {"calendars": fmt_calendars, "objects": fmt_objects, "tasks": fmt_tasks,
               "deleted-calendars": fmt_deleted_calendars, "sharees": fmt_sharees}
 
 
-def format_body(mode, body):
+def format_body(mode, body, *extra):
     """Format a multistatus body; fall back to the raw text if it is not XML."""
     try:
         root = ET.fromstring(body)
     except ET.ParseError:
         return body.decode("utf-8", "replace")
-    return FORMATTERS[mode](root)
+    return FORMATTERS[mode](root, *extra)
 
 
 # ------------------------------------------------------------------ HTTP
@@ -262,11 +392,11 @@ class Client:
     def report(self, url, body):
         return self.request("REPORT", url, body, {"Depth": "1", "Content-Type": XML_CT})
 
-    def show(self, mode, body):
+    def show(self, mode, body, *extra):
         if self.raw:
             sys.stdout.write(body.decode("utf-8", "replace") + "\n")
         else:
-            sys.stdout.write(format_body(mode, body))
+            sys.stdout.write(format_body(mode, body, *extra))
 
     # -- locating things
 
@@ -357,6 +487,171 @@ def query_body(inner, data="<c:calendar-data/>"):
             f'<c:filter><c:comp-filter name="VCALENDAR">{inner}</c:comp-filter></c:filter></c:calendar-query>')
 
 
+def ical_escape(v):
+    """RFC 5545 TEXT escaping."""
+    v = v.replace("\r\n", "\n").replace("\r", "\n")
+    return v.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+
+def fold(line):
+    """Fold one content line at 75 octets without splitting a UTF-8 character (RFC 5545 3.1)."""
+    b = line.encode("utf-8")
+    parts, limit = [], 75
+    while len(b) > limit:
+        cut = limit
+        while cut > 0 and (b[cut] & 0xC0) == 0x80:
+            cut -= 1
+        parts.append(b[:cut])
+        b, limit = b[cut:], 74  # continuation lines start with a space
+    parts.append(b)
+    return "\r\n ".join(p.decode("utf-8") for p in parts)
+
+
+def now_utc():
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def today_utc_midnight():
+    """Start of today (the machine's local date) as a UTC CalDAV time."""
+    return time.strftime("%Y%m%d", time.localtime()) + "T000000Z"
+
+
+def one_second_before(t):
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(calendar.timegm(time.strptime(t, "%Y%m%dT%H%M%SZ")) - 1))
+
+
+def due_prop(value, tz=""):
+    """--due value -> DUE content line. Date, UTC time, or local time with --tz."""
+    t = value.replace("-", "").replace(":", "")
+    if re.fullmatch(r"\d{8}", t):
+        if tz:
+            die("--tz needs a time, not just a date")
+        return f"DUE;VALUE=DATE:{t}"
+    if tz:
+        m = re.fullmatch(r"(\d{8}T\d{4})(\d{2})?", t)
+        if not m:
+            die(f"--due '{value}' with --tz must be a local time like 2026-12-05T17:00")
+        if not re.fullmatch(r"[A-Za-z0-9_+\-/]+", tz):
+            die(f"--tz '{tz}' must be an IANA zone like Europe/Paris")
+        return f"DUE;TZID={tz}:{m.group(1)}{m.group(2) or '00'}"
+    t = re.sub(r"^(\d{8}T\d{4})Z$", r"\g<1>00Z", t)
+    return f"DUE:{utc(t)}"
+
+
+def todo_filter(args):
+    """comp-filter for todos/task listing from --all/--overdue/--before/--tag."""
+    inner = ""
+    if not args.flag("--all"):
+        inner += '<c:prop-filter name="COMPLETED"><c:is-not-defined/></c:prop-filter>'
+    before = args.opt("--before")
+    if before and args.flag("--overdue"):
+        die("use either --overdue or --before, not both")
+    end = utc(before) if before else today_utc_midnight() if args.flag("--overdue") else ""
+    if end:
+        # Nextcloud treats a prop-filter time-range end as inclusive, so "due before X" asks for X minus 1 s.
+        end = one_second_before(end)
+        inner += f'<c:prop-filter name="DUE"><c:time-range end="{end}"/></c:prop-filter>'
+    tag = args.opt("--tag")
+    if tag:
+        inner += (f'<c:prop-filter name="CATEGORIES"><c:text-match collation="i;unicode-casemap">'
+                  f"{xml_escape(tag)}</c:text-match></c:prop-filter>")
+    return f'<c:comp-filter name="VTODO">{inner}</c:comp-filter>'
+
+
+def edit_task(text, mode, stamp):
+    """Set a task done/open by editing only the master VTODO's own lines; keep all other lines as they are.
+
+    Returns (new_text, uid). Raises via die() for non-tasks and recurring tasks."""
+    raw = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if raw and raw[-1] == "":
+        raw.pop()
+    logical = []  # [name, value, [raw lines]]
+    for ln in raw:
+        if ln[:1] in (" ", "\t") and logical:
+            logical[-1][2].append(ln)
+            logical[-1][1] += ln[1:]
+        else:
+            name, _, value = split_prop(ln)
+            logical.append([name, value, [ln]])
+    # find VTODO blocks one level below VCALENDAR
+    blocks, depth, start = [], 0, None
+    for i, (name, value, _) in enumerate(logical):
+        if name == "BEGIN":
+            depth += 1
+            if depth == 2 and value.upper() == "VTODO":
+                start = i
+        elif name == "END":
+            if depth == 2 and start is not None and value.upper() == "VTODO":
+                blocks.append((start, i))
+                start = None
+            depth -= 1
+    master = None
+    for s_, e_ in blocks:
+        own = own_lines(logical, s_, e_)
+        if not any(logical[k][0] == "RECURRENCE-ID" for k in own):
+            master = (s_, e_, own)
+            break
+    if master is None:
+        die("this object has no VTODO master; it is not a task")
+    s_, e_, own = master
+    names = {logical[k][0] for k in own}
+    uid = next((logical[k][1] for k in own if logical[k][0] == "UID"), "")
+    if "RRULE" in names or "RDATE" in names:
+        die("this task repeats; completing its master would end the whole series. "
+            "Edit it by hand (get/update) as described in references/icalendar.md")
+    drop = {"STATUS", "COMPLETED", "PERCENT-COMPLETE", "DTSTAMP", "LAST-MODIFIED"}
+    new = ["STATUS:COMPLETED", f"COMPLETED:{stamp}", "PERCENT-COMPLETE:100"] if mode == "done" \
+        else ["STATUS:NEEDS-ACTION", "PERCENT-COMPLETE:0"]
+    new += [f"DTSTAMP:{stamp}", f"LAST-MODIFIED:{stamp}"]
+    # Properties must come before sub-components (VALARM), so insert at the first nested BEGIN.
+    insert_at = next((k for k in range(s_ + 1, e_) if logical[k][0] == "BEGIN"), e_)
+    out = []
+    for k, (name, _, lines) in enumerate(logical):
+        if k == insert_at:
+            out += new
+        if k in own and name in drop:
+            continue
+        out += lines
+    return "\r\n".join(out) + "\r\n", uid
+
+
+def own_lines(logical, s_, e_):
+    """Indices of a component's own property lines (not those of nested VALARMs)."""
+    own, depth = set(), 0
+    for k in range(s_ + 1, e_):
+        name = logical[k][0]
+        if name == "BEGIN":
+            depth += 1
+        elif name == "END":
+            depth -= 1
+        elif depth == 0:
+            own.add(k)
+    return own
+
+
+def put_new(cl, cal, ics, uid):
+    """Store a new object under a name derived from its UID; never overwrite."""
+    # Resource name: the UID if it is filename-safe, otherwise random (never leak event data in URLs).
+    name = f"{uid}.ics" if re.fullmatch(r"[A-Za-z0-9._@-]{1,200}", uid) else f"{secrets.token_hex(16)}.ics"
+    url = cl.cal_url(cal) + seg(name)
+    r = cl.request("PUT", url, ics, {"If-None-Match": "*", "Content-Type": ICS_CT})
+    print(f"created: {cl.path(url)}")
+    print(f"ETag: {r.header('ETag')}")
+
+
+def has_objects(body):
+    try:
+        return ET.fromstring(body).find(D + "response") is not None
+    except ET.ParseError:
+        return False
+
+
+def uid_query(uid, comp="VEVENT"):
+    return (f'<c:comp-filter name="{xml_escape(comp)}"><c:prop-filter name="UID">'
+            f'<c:text-match collation="i;octet">{xml_escape(uid)}</c:text-match>'
+            f"</c:prop-filter></c:comp-filter>")
+
+
 # ------------------------------------------------------------------ commands
 
 def cmd_discover(cl, args):
@@ -392,12 +687,74 @@ def cmd_events(cl, args):
 
 
 def cmd_todos(cl, args):
-    need(args, 1, "todos CAL [--all]")
-    inner = ('<c:comp-filter name="VTODO"><c:prop-filter name="COMPLETED"><c:is-not-defined/>'
-             '</c:prop-filter></c:comp-filter>')
-    if args.flag("--all"):
-        inner = '<c:comp-filter name="VTODO"/>'
-    cl.show("objects", cl.report(cl.cal_url(args.pos[0]), query_body(inner)).body)
+    need(args, 1, "todos CAL [--all] [--overdue | --before TIME] [--tag TAG]")
+    r = cl.report(cl.cal_url(args.pos[0]), query_body(todo_filter(args)))
+    cl.show("tasks", r.body, args.opt("--tag") or "")
+
+
+def cmd_task(cl, args):
+    need(args, 2, 'task CAL "Summary" [--due DATE|TIME [--tz ZONE]] [--priority 1-9] [--parent UID] '
+                  '[--tag a,b] [--note TEXT]')
+    cal, summary = args.pos[0], args.pos[1]
+    if not summary.strip():
+        die("the summary must not be empty")
+    uid = str(uuid.uuid4())
+    stamp = now_utc()
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//caldav-curl-skill//EN", "BEGIN:VTODO",
+             f"UID:{uid}", f"DTSTAMP:{stamp}", f"CREATED:{stamp}", f"LAST-MODIFIED:{stamp}",
+             f"SUMMARY:{ical_escape(summary)}"]
+    if args.opt("--due"):
+        lines.append(due_prop(args.opt("--due"), args.opt("--tz") or ""))
+    elif args.opt("--tz"):
+        die("--tz only applies to --due")
+    prio = args.opt("--priority")
+    if prio:
+        if not re.fullmatch(r"[1-9]", prio):
+            die("--priority must be 1 (highest) to 9 (lowest)")
+        lines.append(f"PRIORITY:{prio}")
+    if args.opt("--tag"):
+        tags = [ical_escape(t.strip()) for t in args.opt("--tag").split(",") if t.strip()]
+        if tags:
+            lines.append("CATEGORIES:" + ",".join(tags))
+    if args.opt("--note"):
+        lines.append(f"DESCRIPTION:{ical_escape(args.opt('--note'))}")
+    parent = args.opt("--parent")
+    if parent:
+        r = cl.report(cl.cal_url(cal), query_body(uid_query(parent, "VTODO"), ""))
+        if not has_objects(r.body):
+            die(f"no task with UID {parent} in {cal}; the parent must be in the same calendar")
+        lines.append(f"RELATED-TO:{parent}")
+    lines += ["STATUS:NEEDS-ACTION", "END:VTODO", "END:VCALENDAR"]
+    put_new(cl, cal, "".join(fold(ln) + "\r\n" for ln in lines), uid)
+    print(f"UID: {uid}")
+
+
+def set_task_state(cl, args, mode):
+    need(args, 1, f"{mode} HREF")
+    url = cl.obj_url(args.pos[0])
+    r = cl.request("GET", url)
+    etag = r.header("ETag")
+    text, uid = edit_task(r.body.decode("utf-8"), mode, now_utc())
+    r = cl.request("PUT", url, text, {"Content-Type": ICS_CT, "If-Match": etag})
+    print(f"{'completed' if mode == 'done' else 'reopened'}: {cl.path(url)}")
+    print(f"ETag: {r.header('ETag')}")
+    if mode == "done" and uid:
+        cal = url.rsplit("/", 1)[0] + "/"
+        inner = ('<c:comp-filter name="VTODO"><c:prop-filter name="COMPLETED"><c:is-not-defined/></c:prop-filter>'
+                 f'<c:prop-filter name="RELATED-TO"><c:text-match collation="i;octet">{xml_escape(uid)}'
+                 "</c:text-match></c:prop-filter></c:comp-filter>")
+        r = cl.report(cal, query_body(inner))
+        if b"VTODO" in r.body:
+            print("open subtasks (not changed):")
+            cl.show("tasks", r.body)
+
+
+def cmd_done(cl, args):
+    set_task_state(cl, args, "done")
+
+
+def cmd_reopen(cl, args):
+    set_task_state(cl, args, "reopen")
 
 
 def cmd_search(cl, args):
@@ -413,10 +770,7 @@ def cmd_search(cl, args):
 def cmd_uid(cl, args):
     need(args, 2, "uid CAL UID [COMPONENT=VEVENT]")
     comp = args.pos[2] if len(args.pos) > 2 else "VEVENT"
-    inner = (f'<c:comp-filter name="{xml_escape(comp)}"><c:prop-filter name="UID">'
-             f'<c:text-match collation="i;octet">{xml_escape(args.pos[1])}</c:text-match>'
-             f"</c:prop-filter></c:comp-filter>")
-    cl.show("objects", cl.report(cl.cal_url(args.pos[0]), query_body(inner)).body)
+    cl.show("objects", cl.report(cl.cal_url(args.pos[0]), query_body(uid_query(args.pos[1], comp))).body)
 
 
 def cmd_get(cl, args):
@@ -430,12 +784,7 @@ def cmd_get(cl, args):
 def cmd_create(cl, args):
     need(args, 2, "create CAL FILE|-   (iCalendar with exactly one UID)")
     ics, uid = read_ics(args.pos[1])
-    # Resource name: the UID if it is filename-safe, otherwise random (never leak event data in URLs).
-    name = f"{uid}.ics" if re.fullmatch(r"[A-Za-z0-9._@-]{1,200}", uid) else f"{secrets.token_hex(16)}.ics"
-    url = cl.cal_url(args.pos[0]) + seg(name)
-    r = cl.request("PUT", url, ics, {"If-None-Match": "*", "Content-Type": ICS_CT})
-    print(f"created: {cl.path(url)}")
-    print(f"ETag: {r.header('ETag')}")
+    put_new(cl, args.pos[0], ics, uid)
 
 
 def cmd_update(cl, args):
@@ -589,7 +938,13 @@ USAGE = """caldav.py [--raw] COMMAND [ARGS]       (env: NC_URL, NC_USER, NC_PASS
   discover                          server capabilities, calendar home, calendar list
   calendars                         list calendars (slug, name, components, access)
   events CAL START END [--expand]   events overlapping [START, END) in UTC; --expand splits recurrences
-  todos CAL [--all]                 open tasks (no COMPLETED); --all for every task
+  todos CAL [OPTIONS]               open tasks as a table, subtasks nested under parents
+                                      --all (include completed) --overdue (due before today)
+                                      --before TIME (due before) --tag TAG (exact category)
+  task CAL "Summary" [OPTIONS]      create a task: --due DATE|TIME [--tz ZONE] --priority 1-9
+                                      --parent UID --tag a,b --note TEXT
+  done HREF                         mark a task completed (keeps everything else; If-Match)
+  reopen HREF                       mark a completed task as open again
   search CAL TEXT [PROP] [COMP]     substring match, default PROP=SUMMARY COMP=VEVENT
   uid CAL UID [COMP]                find the object holding a UID
   get HREF                          print ETag and iCalendar of one object
@@ -609,21 +964,38 @@ USAGE = """caldav.py [--raw] COMMAND [ARGS]       (env: NC_URL, NC_USER, NC_PASS
 
 CAL is a slug ("personal"), a path, or a URL. HREF is the path printed by events/todos/search.
 Times: 20251201, 20251201T090000Z or 2025-12-01T09:00:00Z (UTC). --raw prints server XML.
+task --due also takes a date (2025-12-05 = all day) or a local time with --tz Europe/Paris.
 """
 
-FLAGS = ("--expand", "--all", "--yes", "--force")
+FLAGS = ("--expand", "--all", "--yes", "--force", "--overdue")
+OPTIONS = ("--due", "--tz", "--priority", "--parent", "--tag", "--note", "--before")
 
 
 class Args:
-    """Positional arguments plus the few boolean flags; mirrors caldav.sh's calling convention."""
+    """Positional arguments, boolean flags and --name VALUE options; mirrors caldav.sh."""
 
     def __init__(self, argv):
-        self.flags = {a for a in argv if a in FLAGS}
-        # "--force" stays positional too, so `update HREF FILE --force` works like the shell version.
-        self.pos = [a for a in argv if a not in FLAGS or a == "--force"]
+        self.flags, self.opts, self.pos = set(), {}, []
+        it = iter(argv)
+        for a in it:
+            if a in OPTIONS:
+                value = next(it, None)
+                if value is None:
+                    die(f"{a} needs a value")
+                self.opts[a] = value
+                continue
+            if a in FLAGS:
+                self.flags.add(a)
+                if a != "--force":
+                    continue
+            # "--force" stays positional too, so `update HREF FILE --force` works like the shell version.
+            self.pos.append(a)
 
     def flag(self, name):
         return name in self.flags
+
+    def opt(self, name):
+        return self.opts.get(name)
 
 
 def need(args, n, usage):
@@ -643,8 +1015,12 @@ def main(argv=None):
         return 0
     if cmd == "_format":  # internal: caldav.sh pipes XML here for formatting
         if not rest or rest[0] not in FORMATTERS:
-            die("usage: _format calendars|objects|deleted-calendars|sharees < multistatus.xml")
-        sys.stdout.write(format_body(rest[0], sys.stdin.buffer.read()))
+            die("usage: _format calendars|objects|tasks|deleted-calendars|sharees [TAG] < multistatus.xml")
+        sys.stdout.write(format_body(rest[0], sys.stdin.buffer.read(), *rest[1:2]))
+        return 0
+    if cmd == "_fold":  # internal: caldav.sh folds generated lines here when Python exists
+        for ln in sys.stdin.read().splitlines():
+            sys.stdout.write(fold(ln) + "\r\n")
         return 0
     if cmd not in COMMANDS:
         sys.stderr.write(USAGE)
