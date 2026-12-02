@@ -107,7 +107,7 @@ Write a complete iCalendar object and send it with `create`. A heredoc works wel
 python3 scripts/caldav.py create personal - <<'EOF'
 BEGIN:VCALENDAR
 VERSION:2.0
-PRODID:-//ai-skills//nextcloud-caldav 1.1//EN
+PRODID:-//ai-skills//nextcloud-caldav//EN
 BEGIN:VEVENT
 UID:4f1c2a9e-8d1b-4c55-9a7e-2b8f6e0d3c11
 DTSTAMP:20261130T120000Z

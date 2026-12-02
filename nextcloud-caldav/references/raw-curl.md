@@ -122,7 +122,7 @@ curl -sS -u "$NC_USER:$NC_PASS" -X MKCALENDAR -H 'Content-Type: application/xml;
 <c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:x="http://apple.com/ns/ical/">
   <d:set><d:prop>
     <d:displayname>Team</d:displayname>
-    <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+    <c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/></c:supported-calendar-component-set>
     <x:calendar-color>#0082C9</x:calendar-color>
   </d:prop></d:set>
 </c:mkcalendar>'
@@ -138,7 +138,7 @@ curl -sS -u "$NC_USER:$NC_PASS" -X PROPPATCH -H 'Content-Type: application/xml; 
 curl -sS -u "$NC_USER:$NC_PASS" -X DELETE "$DAV/calendars/$NC_USER/team/" -w '%{http_code}\n'
 ```
 
-`supported-calendar-component-set` can only be set at creation time. A later PROPPATCH of it gets a 403 for that property, so create a new calendar if you need other component types.
+`supported-calendar-component-set` can only be set at creation time. A later PROPPATCH of it gets a 403 for that property, so create a new calendar if you need other component types. Keep VTODO in the set unless the calendar should never hold tasks; `caldav.py mkcal` uses `VEVENT,VTODO` by default.
 
 ## Sharing (Nextcloud-specific)
 

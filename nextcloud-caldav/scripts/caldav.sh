@@ -13,6 +13,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERSION="$(tr -d ' \r\n' 2>/dev/null <"$HERE/../VERSION")" || VERSION=""   # single source for both clients
+VERSION="${VERSION:-unknown}"
+PRODID="-//ai-skills//nextcloud-caldav $VERSION//EN"
 FORMATTER="$HERE/caldav.py"   # its internal `_format` command turns XML into compact text
 RAW=0
 
@@ -41,7 +44,7 @@ STATUS=""
 # dav METHOD URL [curl args...]  -> body in $TMP/body, headers in $TMP/hdr, code in $STATUS
 dav() {
   local method="$1" url="$2"; shift 2
-  STATUS="$(curl -sS -K <(curl_auth) -X "$method" -A "nextcloud-caldav/1.1 (curl)" \
+  STATUS="$(curl -sS -K <(curl_auth) -X "$method" -A "nextcloud-caldav/$VERSION (curl)" \
     -D "$TMP/hdr" -o "$TMP/body" -w '%{http_code}' "$@" "$url")" || die "curl failed for $method $url"
 }
 
@@ -288,7 +291,7 @@ cmd_task() { # CAL "Summary" [--due ..] [--tz ..] [--priority ..] [--parent ..] 
     grep -q 'response>' "$TMP/body" || die "no task with UID $parent in $cal; the parent must be in the same calendar"
   fi
   {
-    printf '%s\n' BEGIN:VCALENDAR VERSION:2.0 'PRODID:-//ai-skills//nextcloud-caldav 1.1//EN' BEGIN:VTODO \
+    printf '%s\n' BEGIN:VCALENDAR VERSION:2.0 "PRODID:$PRODID" BEGIN:VTODO \
       "UID:$uid" "DTSTAMP:$stamp" "CREATED:$stamp" "LAST-MODIFIED:$stamp" "SUMMARY:$(ical_escape "$summary")"
     [[ -n "$due" ]] && printf '%s\n' "$due"
     [[ -n "$prio" ]] && printf 'PRIORITY:%s\n' "$prio"

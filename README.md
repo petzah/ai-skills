@@ -61,6 +61,10 @@ An `exec` provider (a password manager or vault helper) works the same way. Then
 
 Skills that include an `evals/` folder use the `claude plugin eval` case layout: `prompt.md`, `case.yaml` and `graders/`. The nextcloud-caldav evals need a Nextcloud test server; `evals/seed.sh` creates the shared calendar the cases expect.
 
+## Releasing
+
+`nextcloud-caldav/VERSION` holds the skill's version. Both clients read it for the User-Agent and for the PRODID of objects they create. Bump it in the same commit that the `vX.Y.Z` tag points to.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

@@ -16,7 +16,7 @@ Copy a template, give it a fresh UID and the current DTSTAMP, and send it with `
 ```
 BEGIN:VCALENDAR
 VERSION:2.0
-PRODID:-//ai-skills//nextcloud-caldav 1.1//EN
+PRODID:-//ai-skills//nextcloud-caldav//EN
 BEGIN:VEVENT
 UID:0c6f3f8e-2b1d-4c1e-9d0f-6a1b2c3d4e5f
 DTSTAMP:20261130T120000Z
@@ -113,7 +113,7 @@ END:VALARM
 ```
 BEGIN:VCALENDAR
 VERSION:2.0
-PRODID:-//ai-skills//nextcloud-caldav 1.1//EN
+PRODID:-//ai-skills//nextcloud-caldav//EN
 BEGIN:VTODO
 UID:...
 DTSTAMP:20261130T120000Z
