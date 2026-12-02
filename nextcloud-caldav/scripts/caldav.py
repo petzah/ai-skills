@@ -32,7 +32,7 @@ NC = "{http://nextcloud.com/ns}"
 NS = 'xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"'
 XML_CT = "application/xml; charset=utf-8"
 ICS_CT = "text/calendar; charset=utf-8"
-USER_AGENT = "caldav-curl-skill/1.0 (python)"
+USER_AGENT = "nextcloud-caldav/1.1 (python)"
 
 # iCalendar properties worth showing in a listing; everything else stays in `get`.
 SHOW = ("UID", "SUMMARY", "DTSTART", "DTEND", "DURATION", "DUE", "RRULE", "RDATE",
@@ -700,7 +700,7 @@ def cmd_task(cl, args):
         die("the summary must not be empty")
     uid = str(uuid.uuid4())
     stamp = now_utc()
-    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//caldav-curl-skill//EN", "BEGIN:VTODO",
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//ai-skills//nextcloud-caldav 1.1//EN", "BEGIN:VTODO",
              f"UID:{uid}", f"DTSTAMP:{stamp}", f"CREATED:{stamp}", f"LAST-MODIFIED:{stamp}",
              f"SUMMARY:{ical_escape(summary)}"]
     if args.opt("--due"):
